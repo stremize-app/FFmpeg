@@ -26,6 +26,7 @@
 #include "libavutil/attributes.h"
 #include "libavutil/hwcontext_videotoolbox.h"
 #include "libavutil/mem.h"
+#include "libavutil/dovi_meta.h"
 #include "vt_internal.h"
 #include "libavutil/avutil.h"
 #include "libavutil/hwcontext.h"
@@ -39,6 +40,7 @@
 #include "mpegvideo.h"
 #include "proresdec.h"
 #include "prores_raw.h"
+#include "put_bits.h"
 #include <Availability.h>
 #include <AvailabilityMacros.h>
 #include <TargetConditionals.h>
@@ -49,6 +51,12 @@
 #ifndef kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder
 #  define kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder CFSTR("EnableHardwareAcceleratedVideoDecoder")
 #endif
+/* Older SDKs lack the Dolby Vision HEVC fourcc; 'dvh1' is the Apple codec type. */
+#ifndef kCMVideoCodecType_DolbyVisionHEVC
+#  define kCMVideoCodecType_DolbyVisionHEVC 'dvh1'
+#endif
+
+#define VT_DOVI_CONF_SIZE 24
 
 #if !HAVE_KCMVIDEOCODECTYPE_HEVC
 enum { kCMVideoCodecType_HEVC = 'hvc1' };
@@ -118,10 +126,72 @@ int ff_videotoolbox_buffer_append(VTContext *vtctx,
     return 0;
 }
 
+static const AVDOVIDecoderConfigurationRecord *videotoolbox_get_dovi_conf(const AVCodecContext *avctx)
+{
+    const AVPacketSideData *sd = ff_get_coded_side_data(avctx, AV_PKT_DATA_DOVI_CONF);
+    if (!sd || !sd->data || sd->size < sizeof(AVDOVIDecoderConfigurationRecord))
+        return NULL;
+    return (const AVDOVIDecoderConfigurationRecord *)sd->data;
+}
+
+static CFDataRef videotoolbox_dvcc_extradata_create(AVCodecContext *avctx,
+                                                    const AVDOVIDecoderConfigurationRecord *dovi)
+{
+    uint8_t buf[VT_DOVI_CONF_SIZE];
+    PutBitContext pb;
+
+    if (!dovi)
+        return NULL;
+
+    init_put_bits(&pb, buf, sizeof(buf));
+    put_bits(&pb, 8, dovi->dv_version_major);
+    put_bits(&pb, 8, dovi->dv_version_minor);
+    put_bits(&pb, 7, dovi->dv_profile & 0x7f);
+    put_bits(&pb, 6, dovi->dv_level & 0x3f);
+    put_bits(&pb, 1, !!dovi->rpu_present_flag);
+    put_bits(&pb, 1, !!dovi->el_present_flag);
+    put_bits(&pb, 1, !!dovi->bl_present_flag);
+    put_bits(&pb, 4, dovi->dv_bl_signal_compatibility_id & 0x0f);
+    put_bits(&pb, 2, dovi->dv_md_compression & 0x03);
+    put_bits(&pb, 26, 0);
+    put_bits32(&pb, 0);
+    put_bits32(&pb, 0);
+    put_bits32(&pb, 0);
+    put_bits32(&pb, 0);
+    flush_put_bits(&pb);
+
+    av_log(avctx, AV_LOG_DEBUG,
+           "VideoToolbox DOVI %s box profile=%u level=%u compat=%u\n",
+           dovi->dv_profile > 10 ? "dvwC" : (dovi->dv_profile > 7 ? "dvvC" : "dvcC"),
+           dovi->dv_profile, dovi->dv_level, dovi->dv_bl_signal_compatibility_id);
+
+    return CFDataCreate(kCFAllocatorDefault, buf, sizeof(buf));
+}
+
+/* Apple DV Profile 5 requires colr/nclc with Unspecified (2,2,2). */
+static CFDataRef videotoolbox_colr_unspecified_create(void)
+{
+    uint8_t buf[10];
+
+    buf[0] = 'n';
+    buf[1] = 'c';
+    buf[2] = 'l';
+    buf[3] = 'c';
+    AV_WB16(buf + 4, 2); /* color primaries: Unspecified */
+    AV_WB16(buf + 6, 2); /* transfer characteristics: Unspecified */
+    AV_WB16(buf + 8, 2); /* matrix coefficients: Unspecified */
+
+    return CFDataCreate(kCFAllocatorDefault, buf, sizeof(buf));
+}
+
 static int videotoolbox_postproc_frame(void *avctx, AVFrame *frame)
 {
     int ret;
     VTHWFrame *ref = (VTHWFrame *)frame->buf[0]->data;
+    AVCodecContext *codec = avctx;
+    VTContext *vtctx;
+    const AVDOVIDecoderConfigurationRecord *dovi;
+    int skip_attachments;
 
     if (!ref->pixbuf) {
         av_log(avctx, AV_LOG_ERROR, "No frame decoded?\n");
@@ -134,8 +204,18 @@ static int videotoolbox_postproc_frame(void *avctx, AVFrame *frame)
     frame->crop_top = 0;
     frame->crop_bottom = 0;
 
-    if ((ret = av_vt_pixbuf_set_attachments(avctx, ref->pixbuf, frame)) < 0)
-        return ret;
+    /* When Apple's Dolby Vision decoder (dvh1) is active, VT already sets the
+     * correct CVPixelBuffer color attachments (often BT.2020+PQ after reshape).
+     * Overwriting them with bitstream ICTCP/IPT-C2 tags makes ASBDL show purple/green.
+     * Profile 5 is ICTCP even on HEVC fallback — never write those tags. */
+    vtctx = codec->internal ? codec->internal->hwaccel_priv_data : NULL;
+    dovi = videotoolbox_get_dovi_conf(codec);
+    skip_attachments = (vtctx && vtctx->dovi_active) ||
+                       (dovi && dovi->dv_profile == 5);
+    if (!skip_attachments) {
+        if ((ret = av_vt_pixbuf_set_attachments(avctx, ref->pixbuf, frame)) < 0)
+            return ret;
+    }
 
     frame->data[3] = (uint8_t*)ref->pixbuf;
 
@@ -820,9 +900,9 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
     CFDictionarySetValue(buffer_attributes, kCVPixelBufferWidthKey, w);
     CFDictionarySetValue(buffer_attributes, kCVPixelBufferHeightKey, h);
 #if TARGET_OS_IPHONE
-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferOpenGLESCompatibilityKey, kCFBooleanTrue);
+    CFDictionarySetValue(buffer_attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
 #else
-    CFDictionarySetValue(buffer_attributes, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCFBooleanTrue);
+    CFDictionarySetValue(buffer_attributes, kCVPixelBufferMetalCompatibilityKey, kCFBooleanTrue);
 #endif
 
     CFRelease(io_surface_properties);
@@ -833,30 +913,21 @@ static CFDictionaryRef videotoolbox_buffer_attributes_create(int width,
     return buffer_attributes;
 }
 
-static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec_type,
-                                                          AVCodecContext *avctx)
+static CFDictionaryRef videotoolbox_sample_atoms_create(CMVideoCodecType codec_type,
+                                                        AVCodecContext *avctx)
 {
     CFMutableDictionaryRef avc_info;
     CFDataRef data = NULL;
-
-    CFMutableDictionaryRef config_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
-                                                                   0,
-                                                                   &kCFTypeDictionaryKeyCallBacks,
-                                                                   &kCFTypeDictionaryValueCallBacks);
-
-    CFDictionarySetValue(config_info,
-                        avctx->codec_id == AV_CODEC_ID_HEVC
-                        || avctx->codec_id == AV_CODEC_ID_PRORES
-                        || avctx->codec_id == AV_CODEC_ID_PRORES_RAW
-                            ?
-                            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder :
-                            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
-                         kCFBooleanTrue);
+    CFDataRef dovi_data = NULL;
+    CFDataRef colr_data = NULL;
+    const AVDOVIDecoderConfigurationRecord *dovi = NULL;
 
     avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
-                                         1,
+                                         4,
                                          &kCFTypeDictionaryKeyCallBacks,
                                          &kCFTypeDictionaryValueCallBacks);
+    if (!avc_info)
+        return NULL;
 
     switch (codec_type) {
     case kCMVideoCodecType_MPEG4Video :
@@ -869,6 +940,24 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
         data = ff_videotoolbox_avcc_extradata_create(avctx);
         if (data)
             CFDictionarySetValue(avc_info, CFSTR("avcC"), data);
+        break;
+    case kCMVideoCodecType_DolbyVisionHEVC :
+        data = ff_videotoolbox_hvcc_extradata_create(avctx);
+        if (data)
+            CFDictionarySetValue(avc_info, CFSTR("hvcC"), data);
+        dovi = videotoolbox_get_dovi_conf(avctx);
+        if (dovi) {
+            dovi_data = videotoolbox_dvcc_extradata_create(avctx, dovi);
+            if (dovi_data) {
+                CFStringRef box = dovi->dv_profile > 10 ? CFSTR("dvwC") :
+                                  (dovi->dv_profile > 7 ? CFSTR("dvvC") : CFSTR("dvcC"));
+                CFDictionarySetValue(avc_info, box, dovi_data);
+            }
+        }
+        /* Apple HDR metadata: Profile 5 requires colr/nclc Unspecified (2,2,2). */
+        colr_data = videotoolbox_colr_unspecified_create();
+        if (colr_data)
+            CFDictionarySetValue(avc_info, CFSTR("colr"), colr_data);
         break;
     case kCMVideoCodecType_HEVC :
         data = ff_videotoolbox_hvcc_extradata_create(avctx);
@@ -893,29 +982,88 @@ static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec
         break;
     }
 
-    CFDictionarySetValue(config_info,
-            kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
-            avc_info);
-
     if (data)
         CFRelease(data);
+    if (dovi_data)
+        CFRelease(dovi_data);
+    if (colr_data)
+        CFRelease(colr_data);
 
-    CFRelease(avc_info);
-    return config_info;
+    return avc_info;
+}
+
+/* Extensions for CMVideoFormatDescriptionCreate — atoms only, no VT session keys. */
+static CFDictionaryRef videotoolbox_format_extensions_create(CMVideoCodecType codec_type,
+                                                             AVCodecContext *avctx)
+{
+    CFMutableDictionaryRef extensions;
+    CFDictionaryRef atoms;
+
+    extensions = CFDictionaryCreateMutable(kCFAllocatorDefault,
+                                           0,
+                                           &kCFTypeDictionaryKeyCallBacks,
+                                           &kCFTypeDictionaryValueCallBacks);
+    if (!extensions)
+        return NULL;
+
+    atoms = videotoolbox_sample_atoms_create(codec_type, avctx);
+    if (!atoms) {
+        CFRelease(extensions);
+        return NULL;
+    }
+
+    CFDictionarySetValue(extensions,
+                         kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+                         atoms);
+    CFRelease(atoms);
+
+    return extensions;
+}
+
+/* Spec for VTDecompressionSessionCreate — hardware accel flags only. */
+static CFDictionaryRef videotoolbox_session_spec_create(AVCodecContext *avctx)
+{
+    CFMutableDictionaryRef spec;
+
+    spec = CFDictionaryCreateMutable(kCFAllocatorDefault,
+                                     1,
+                                     &kCFTypeDictionaryKeyCallBacks,
+                                     &kCFTypeDictionaryValueCallBacks);
+    if (!spec)
+        return NULL;
+
+    CFDictionarySetValue(spec,
+                         avctx->codec_id == AV_CODEC_ID_HEVC
+                         || avctx->codec_id == AV_CODEC_ID_PRORES
+                         || avctx->codec_id == AV_CODEC_ID_PRORES_RAW
+                             ?
+                             kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder :
+                             kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
+                         kCFBooleanTrue);
+
+    return spec;
 }
 
 static int videotoolbox_start(AVCodecContext *avctx)
 {
     AVVideotoolboxContext *videotoolbox = videotoolbox_get_context(avctx);
+    VTContext *vtctx = avctx->internal ? avctx->internal->hwaccel_priv_data : NULL;
     OSStatus status;
     VTDecompressionOutputCallbackRecord decoder_cb;
-    CFDictionaryRef decoder_spec;
+    CFDictionaryRef format_ext = NULL;
+    CFDictionaryRef session_spec = NULL;
     CFDictionaryRef buf_attr;
+    const AVDOVIDecoderConfigurationRecord *dovi = videotoolbox_get_dovi_conf(avctx);
+    int tried_dovi = 0;
+    OSType dest_pix_fmt;
 
     if (!videotoolbox) {
         av_log(avctx, AV_LOG_ERROR, "hwaccel context is not set\n");
         return -1;
     }
+
+    if (vtctx)
+        vtctx->dovi_active = false;
 
     switch( avctx->codec_id ) {
     case AV_CODEC_ID_H263 :
@@ -925,7 +1073,15 @@ static int videotoolbox_start(AVCodecContext *avctx)
         videotoolbox->cm_codec_type = kCMVideoCodecType_H264;
         break;
     case AV_CODEC_ID_HEVC :
-        videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
+        if (dovi) {
+            videotoolbox->cm_codec_type = kCMVideoCodecType_DolbyVisionHEVC;
+            tried_dovi = 1;
+            av_log(avctx, AV_LOG_INFO,
+                   "VideoToolbox: enabling Dolby Vision (profile %u level %u compat %u)\n",
+                   dovi->dv_profile, dovi->dv_level, dovi->dv_bl_signal_compatibility_id);
+        } else {
+            videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
+        }
         break;
     case AV_CODEC_ID_MPEG1VIDEO :
         videotoolbox->cm_codec_type = kCMVideoCodecType_MPEG1Video;
@@ -978,41 +1134,86 @@ static int videotoolbox_start(AVCodecContext *avctx)
     }
 #endif
 
-    decoder_spec = videotoolbox_decoder_config_create(videotoolbox->cm_codec_type, avctx);
+    format_ext = videotoolbox_format_extensions_create(videotoolbox->cm_codec_type, avctx);
+    session_spec = videotoolbox_session_spec_create(avctx);
 
-    if (!decoder_spec) {
+    if (!format_ext || !session_spec) {
         av_log(avctx, AV_LOG_ERROR, "decoder specification creation failed\n");
+        if (format_ext)
+            CFRelease(format_ext);
+        if (session_spec)
+            CFRelease(session_spec);
         return -1;
     }
 
+retry_hevc:
     videotoolbox->cm_fmt_desc = videotoolbox_format_desc_create(videotoolbox->cm_codec_type,
-                                                                decoder_spec,
+                                                                format_ext,
                                                                 avctx->width,
                                                                 avctx->height);
     if (!videotoolbox->cm_fmt_desc) {
-        if (decoder_spec)
-            CFRelease(decoder_spec);
+        if (tried_dovi && videotoolbox->cm_codec_type == kCMVideoCodecType_DolbyVisionHEVC) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "VideoToolbox Dolby Vision format desc failed — falling back to HEVC\n");
+            CFRelease(format_ext);
+            videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
+            tried_dovi = 0;
+            format_ext = videotoolbox_format_extensions_create(videotoolbox->cm_codec_type, avctx);
+            if (!format_ext) {
+                av_log(avctx, AV_LOG_ERROR, "decoder specification creation failed\n");
+                CFRelease(session_spec);
+                return -1;
+            }
+            goto retry_hevc;
+        }
+        CFRelease(format_ext);
+        CFRelease(session_spec);
 
         av_log(avctx, AV_LOG_ERROR, "format description creation failed\n");
         return -1;
     }
 
+    dest_pix_fmt = videotoolbox->cv_pix_fmt_type;
+    /* Apple DV / ASBDL need >=10-bit destinations; force P010 for dvh1. */
+    if (tried_dovi && videotoolbox->cm_codec_type == kCMVideoCodecType_DolbyVisionHEVC)
+        dest_pix_fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+
     buf_attr = videotoolbox_buffer_attributes_create(avctx->width,
                                                      avctx->height,
-                                                     videotoolbox->cv_pix_fmt_type);
+                                                     dest_pix_fmt);
 
     decoder_cb.decompressionOutputCallback = videotoolbox_decoder_callback;
     decoder_cb.decompressionOutputRefCon   = avctx->internal->hwaccel_priv_data;
 
     status = VTDecompressionSessionCreate(NULL,                      // allocator
                                           videotoolbox->cm_fmt_desc, // videoFormatDescription
-                                          decoder_spec,              // videoDecoderSpecification
+                                          session_spec,              // videoDecoderSpecification
                                           buf_attr,                  // destinationImageBufferAttributes
                                           &decoder_cb,               // outputCallback
                                           &videotoolbox->session);   // decompressionSessionOut
 
-    if (decoder_spec)
-        CFRelease(decoder_spec);
+    if (status && tried_dovi && videotoolbox->cm_codec_type == kCMVideoCodecType_DolbyVisionHEVC) {
+        av_log(avctx, AV_LOG_WARNING,
+               "VideoToolbox Dolby Vision session failed (%d) — falling back to HEVC\n",
+               (int)status);
+        if (buf_attr)
+            CFRelease(buf_attr);
+        CFRelease(format_ext);
+        CFRelease(videotoolbox->cm_fmt_desc);
+        videotoolbox->cm_fmt_desc = NULL;
+        videotoolbox->cm_codec_type = kCMVideoCodecType_HEVC;
+        tried_dovi = 0;
+        format_ext = videotoolbox_format_extensions_create(videotoolbox->cm_codec_type, avctx);
+        if (!format_ext) {
+            av_log(avctx, AV_LOG_ERROR, "decoder specification creation failed\n");
+            CFRelease(session_spec);
+            return -1;
+        }
+        goto retry_hevc;
+    }
+
+    CFRelease(format_ext);
+    CFRelease(session_spec);
     if (buf_attr)
         CFRelease(buf_attr);
 
@@ -1033,6 +1234,11 @@ static int videotoolbox_start(AVCodecContext *avctx)
         av_log(avctx, AV_LOG_VERBOSE, "VideoToolbox reported invalid data.\n");
         return AVERROR_INVALIDDATA;
     case 0:
+        if (vtctx)
+            vtctx->dovi_active =
+                (videotoolbox->cm_codec_type == kCMVideoCodecType_DolbyVisionHEVC);
+        if (vtctx && vtctx->dovi_active)
+            av_log(avctx, AV_LOG_INFO, "VideoToolbox: Dolby Vision session active (dvh1)\n");
         return 0;
     default:
         av_log(avctx, AV_LOG_VERBOSE, "Unknown VideoToolbox session creation error %d\n", (int)status);

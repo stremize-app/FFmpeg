@@ -46,6 +46,9 @@ typedef struct VTContext {
     uint8_t                     sps[3];
     bool                        reconfig_needed;
 
+    // True when VT session was created as Dolby Vision (dvh1).
+    bool                        dovi_active;
+
     void *logctx;
 } VTContext;
 

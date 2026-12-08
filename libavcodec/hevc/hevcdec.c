@@ -27,6 +27,7 @@
 
 #include "libavutil/attributes.h"
 #include "libavutil/avstring.h"
+#include <string.h>
 #include "libavutil/common.h"
 #include "libavutil/container_fifo.h"
 #include "libavutil/film_grain_params.h"
@@ -4568,7 +4569,17 @@ static int decode_nal_unit(HEVCContext *s, unsigned nal_idx)
     case HEVC_NAL_EOB_NUT:
     case HEVC_NAL_AUD:
     case HEVC_NAL_FD_NUT:
+        break;
     case HEVC_NAL_UNSPEC62: // Dolby Vision RPU
+        /* Dolby Vision RPU: VideoToolbox (dvh1) needs the NAL in the sample
+         * buffer. Soft decode only parses it into side data above. */
+        if (s->avctx->hwaccel && s->avctx->hwaccel->name &&
+            strstr(s->avctx->hwaccel->name, "videotoolbox")) {
+            ret = FF_HW_CALL(s->avctx, decode_slice, nal->raw_data, nal->raw_size);
+            if (ret < 0)
+                goto fail;
+        }
+        break;
     case HEVC_NAL_UNSPEC63: // Dolby Vision EL
         break;
     default:
